@@ -1,0 +1,56 @@
+{
+  "name": "vuetify-adaptive-cursor",
+  "version": "1.0.0",
+  "description": "一个独立的 Vue 3 组件，用于在 Vuetify 3 中实现自适应光标效果。",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "keywords": [
+    "vue",
+    "vue3",
+    "vuetify",
+    "cursor",
+    "component"
+  ],
+  "main": "./dist/vuetify-adaptive-cursor.umd.cjs",
+  "module": "./dist/vuetify-adaptive-cursor.es.js",
+  "types": "./dist/index.d.cts",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/vuetify-adaptive-cursor.es.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/vuetify-adaptive-cursor.umd.cjs"
+      }
+    },
+    "./style.css": "./dist/vuetify-adaptive-cursor.css",
+    "./dist/*": "./dist/*"
+  },
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "postbuild": "node scripts/write-cjs-types.mjs",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "vue": "^3.3.0"
+  },
+  "devDependencies": {
+    "@microsoft/api-extractor": "^7.60.2",
+    "@types/node": "^26.6.11",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "@vue/language-core": "^3.4.0",
+    "@vue/tsconfig": "^0.9.1",
+    "vite": "^8.4.1",
+    "vite-plugin-dts": "^5.1.2"
+  }
+}
