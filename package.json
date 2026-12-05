@@ -1,6 +1,6 @@
 {
   "name": "vuetify-adaptive-cursor",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "一个独立的 Vue 3 组件，用于在 Vuetify 3 中实现自适应光标效果。",
   "type": "module",
   "private": false,
