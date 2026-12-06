@@ -43,6 +43,18 @@ const props = withDefaults(defineProps<{
   absorbDelay?: number
   /** 高速移动时是否沿运动方向拉伸（仅限圆环 / 链接 / 拖拽这些近方形目标） */
   stretch?: boolean
+  /**
+   * 吸附 → 自由：跟手过渡速率。
+   * follow 从 0 混到 1 的每帧基础速率，越大越快回到零延迟跟手。
+   * 对应原 FOLLOW_TO_FREE 常量。默认 0.25。
+   */
+  followToFree?: number
+  /**
+   * 自由 → 吸附：交给缓动锚点驱动的过渡速率。
+   * follow 从 1 混到 0 的每帧基础速率，越大越快收起跟手、切换到吸附缓动。
+   * 对应原 FOLLOW_TO_ABSORB 常量。默认 0.30。
+   */
+  followToAbsorb?: number
   /** 强制十字准星模式 */
   crosshair?: boolean
   /** 是否隐藏系统光标 */
@@ -61,6 +73,8 @@ const props = withDefaults(defineProps<{
   maxOffset: 1.5,
   absorbDelay: 35,
   stretch: true,
+  followToFree: 0.25,
+  followToAbsorb: 0.30,
   crosshair: false,
   hideNativeCursor: true,
   zIndex: 99999,
@@ -133,6 +147,12 @@ let absorbing = false
 let absorbProgress = 0
 
 let goalX = -100, goalY = -100
+/**
+ * 跟手混合系数：
+ *   0 = 完全由缓动锚点 goal 驱动（吸附态，飞入/飞出柔和）
+ *   1 = 完全锚定鼠标位置（自由态，零延迟跟手）
+ */
+let follow = 1
 
 let rx = -100, ry = -100, rw = 0, rh = 0
 const radii = [0, 0, 0, 0, 0, 0, 0, 0]
@@ -450,22 +470,56 @@ function frame() {
   }
   wasStretching = isStretching
 
-  /* 目标锚点 */
-  let idealX: number, idealY: number, goalEase: number
+  /* 目标锚点：
+     吸附时锚点 = 元素中心 + 朝鼠标方向的微偏移；
+     自由时锚点 = 鼠标位置，完全跟手。 */
+  let idealX: number, idealY: number
   if (isAbsorbed && hoverRect) {
-    idealX = hoverRect.left + hoverRect.width / 2
-    idealY = hoverRect.top + hoverRect.height / 2
-    goalEase = GOAL_EASE_ABSORB
+    const elCx = hoverRect.left + hoverRect.width / 2
+    const elCy = hoverRect.top + hoverRect.height / 2
+
+    let leanX = (mouseX - elCx) * STICKY
+    let leanY = (mouseY - elCy) * STICKY
+    const leanDist = Math.sqrt(leanX * leanX + leanY * leanY)
+    const maxOffset = props.maxOffset
+    if (leanDist > maxOffset) {
+      if (maxOffset <= 0) { leanX = 0; leanY = 0 }
+      else { leanX *= maxOffset / leanDist; leanY *= maxOffset / leanDist }
+    }
+    idealX = elCx + leanX
+    idealY = elCy + leanY
   } else {
     idealX = mouseX
     idealY = mouseY
-    goalEase = GOAL_EASE_IDLE
   }
-  goalX = timeLerp(goalX, idealX, goalEase, dt)
-  goalY = timeLerp(goalY, idealY, goalEase, dt)
 
-  /* 目标矩形 */
-  let tx = goalX, ty = goalY, tw = 0, th = 0, tBorder = 1.5
+  /* 平滑锚点：吸附进出时提供柔和过渡（自由态不参与最终输出） */
+  if (Math.abs(goalX - idealX) > 400 || Math.abs(goalY - idealY) > 400) {
+    goalX = idealX
+    goalY = idealY
+  } else {
+    const goalEase = isAbsorbed ? GOAL_EASE_ABSORB : GOAL_EASE_IDLE
+    goalX = timeLerp(goalX, idealX, goalEase, dt)
+    goalY = timeLerp(goalY, idealY, goalEase, dt)
+  }
+  if (Math.abs(goalX - idealX) < 0.3) goalX = idealX
+  if (Math.abs(goalY - idealY) < 0.3) goalY = idealY
+
+  /* 跟手混合：自由态 follow=1，位置直接锚定鼠标，零延迟 */
+  const targetFollow = isAbsorbed ? 0 : 1
+  if (reduceMotion) {
+    follow = targetFollow
+  } else {
+    follow = timeLerp(follow, targetFollow,
+      targetFollow > follow ? props.followToFree : props.followToAbsorb, dt)
+    if (Math.abs(follow - targetFollow) < 0.004) follow = targetFollow
+  }
+
+  const anchorX = lerp(goalX, idealX, follow)
+  const anchorY = lerp(goalY, idealY, follow)
+
+  /* 目标尺寸 */
+  let tw = 0, th = 0, tBorder = 1.5
   const tRadii = [0, 0, 0, 0, 0, 0, 0, 0]
   let isSwitch = false
 
@@ -476,19 +530,6 @@ function frame() {
     const pad = props.pad ?? PAD_FALLBACK
     tw = hoverRect.width + pad * 2
     th = hoverRect.height + pad * 2
-
-    let leanX = (mouseX - goalX) * STICKY
-    let leanY = (mouseY - goalY) * STICKY
-    const leanDist = Math.sqrt(leanX * leanX + leanY * leanY)
-    const maxOffset = props.maxOffset
-    if (leanDist > maxOffset) {
-      if (maxOffset <= 0) { leanX = 0; leanY = 0 }
-      else { leanX *= maxOffset / leanDist; leanY *= maxOffset / leanDist }
-    }
-
-    tx = hoverRect.left - pad + leanX
-    ty = hoverRect.top - pad + leanY
-
     if (hoverCornerStr) {
       fillRadii(tRadii, computeActualRadii(hoverCornerStr, hoverRect), pad, tw, th)
     }
@@ -496,45 +537,30 @@ function frame() {
     isSwitch = prevAbsorbing && hoverEl !== prevHoverEl
   } else if (hoverType === 'link') {
     tw = LINK_SIZE; th = LINK_SIZE
-    tx = goalX - tw / 2; ty = goalY - th / 2
     for (let i = 0; i < 8; i++) tRadii[i] = LINK_SIZE / 2
   } else if (hoverType === 'drag') {
     tw = DRAG_SIZE; th = DRAG_SIZE
-    tx = goalX - tw / 2; ty = goalY - th / 2
     for (let i = 0; i < 8; i++) tRadii[i] = DRAG_SIZE / 2
   } else if (hoverType === 'text') {
     tw = IBEAM_W; th = IBEAM_H
-    tx = goalX - tw / 2; ty = goalY - th / 2
     for (let i = 0; i < 8; i++) tRadii[i] = 1
     tBorder = 1
   } else {
     tw = DEFAULT_SIZE; th = DEFAULT_SIZE
-    tx = goalX - tw / 2; ty = goalY - th / 2
     for (let i = 0; i < 8; i++) tRadii[i] = DEFAULT_SIZE / 2
   }
 
-  /* 矩形插值：四条边同时收敛 */
+  /* 尺寸插值；位置由锚点直接推出，不再二次缓动 */
   let rectEase = reduceMotion ? 1 : RECT_EASE_IDLE
   if (isAbsorbed) rectEase = isSwitch ? RECT_EASE_SWITCH : RECT_EASE_ABSORB
 
-  const curCx = rx + rw / 2
-  const curCy = ry + rh / 2
-  const tgtCx = tx + tw / 2
-  const tgtCy = ty + th / 2
+  rw = timeLerp(rw, tw, rectEase, dt)
+  rh = timeLerp(rh, th, rectEase, dt)
+  if (Math.abs(rw - tw) < 0.5) rw = tw
+  if (Math.abs(rh - th) < 0.5) rh = th
 
-  if (Math.abs(curCx - tgtCx) > 400 || Math.abs(curCy - tgtCy) > 400) {
-    rx = tx; ry = ty; rw = tw; rh = th
-  } else {
-    rx = timeLerp(rx, tx, rectEase, dt)
-    ry = timeLerp(ry, ty, rectEase, dt)
-    rw = timeLerp(rw, tw, rectEase, dt)
-    rh = timeLerp(rh, th, rectEase, dt)
-  }
-
-  if (Math.abs(rx - tx) < 1.2 && Math.abs(ry - ty) < 1.2 &&
-      Math.abs(rw - tw) < 1.2 && Math.abs(rh - th) < 1.2) {
-    rx = tx; ry = ty; rw = tw; rh = th
-  }
+  rx = anchorX - rw / 2
+  ry = anchorY - rh / 2
 
   let radiiSettled = true
   let radiiDirty = false
@@ -550,11 +576,6 @@ function frame() {
 
   press = timeLerp(press, targetPress, 0.30, dt)
   if (Math.abs(press - targetPress) < 0.002) press = targetPress
-
-  if (!isAbsorbed) {
-    if (Math.abs(goalX - mouseX) < 0.5) goalX = mouseX
-    if (Math.abs(goalY - mouseY) < 0.5) goalY = mouseY
-  }
 
   /* 渲染：值没变就不写 DOM */
   const wStr = Math.max(rw, 0)
@@ -634,7 +655,9 @@ function frame() {
   settled = !dirty && !hitDirty && !pendingAbsorb &&
     stretch === 0 &&
     absorbProgress === targetProgress &&
-    rx === tx && ry === ty && rw === tw && rh === th &&
+    follow === targetFollow &&
+    goalX === idealX && goalY === idealY &&
+    rw === tw && rh === th &&
     radiiSettled && borderW === tBorder && press === targetPress &&
     crossOpacity === targetCross
 
@@ -664,10 +687,13 @@ function handleMove(e: PointerEvent | MouseEvent) {
 
   if (firstMove) {
     firstMove = false
-    rx = mouseX - DEFAULT_SIZE / 2
-    ry = mouseY - DEFAULT_SIZE / 2
+    rw = DEFAULT_SIZE
+    rh = DEFAULT_SIZE
+    rx = mouseX - rw / 2
+    ry = mouseY - rh / 2
     goalX = mouseX
     goalY = mouseY
+    follow = 1
     prevX = mouseX
     prevY = mouseY
   }
@@ -794,7 +820,10 @@ onMounted(() => {
 watch(() => props.enabled, (v) => { if (v) start(); else stop() })
 watch(() => props.hideNativeCursor, () => { if (running) applyCursorStyle() })
 watch(() => props.selector, () => { buildRules(); hitDirty = true; dirty = true; wake() })
-watch(() => [props.crosshair, props.pad, props.maxOffset, props.absorbDelay, props.stretch], () => {
+watch(() => [
+  props.crosshair, props.pad, props.maxOffset, props.absorbDelay,
+  props.stretch, props.followToFree, props.followToAbsorb
+], () => {
   hitDirty = true
   dirty = true
   wake()
