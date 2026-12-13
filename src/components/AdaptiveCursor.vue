@@ -1,8 +1,8 @@
 <!--
   AdaptiveCursor — 自适应光标（Vue 3 单文件组件）
 
-  圆环 → 按钮贴合 → 文本 I 形，全流程同一个元素形变；吸附按矩形四边收敛；
-  鼠标静止时主循环休眠，不做命中测试、不读布局、不写样式。
+  圆环 → 按钮贴合 → 文本 I 形 / 尺寸调整双向箭头，全流程同一个元素形变；
+  吸附按矩形四边收敛；鼠标静止时主循环休眠，不做命中测试、不读布局、不写样式。
 
   用法：
     <AdaptiveCursor />
@@ -25,7 +25,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-type CursorType = 'button' | 'link' | 'text' | 'drag' | 'crosshair' | ''
+type ResizeType = 'ew-resize' | 'ns-resize' | 'nwse-resize' | 'nesw-resize'
+type CursorType = 'button' | 'link' | 'text' | 'drag' | 'crosshair' | ResizeType | ''
 interface CornerStrings { tl: string; tr: string; br: string; bl: string }
 
 const props = withDefaults(defineProps<{
@@ -125,6 +126,20 @@ const CROSS_LEN   = 28
 const CROSS_THICK = 1.5
 const CROSS_DOT   = 3
 
+const RESIZE_LEN  = 22
+const RESIZE_THICK = 2
+const RESIZE_EASE = 0.26
+/* 系统光标被隐藏时，需临时读取元素声明的 cursor；缓存避免每帧触发全量重算 */
+const CURSOR_CACHE_TTL = 500
+
+/* 原生 resize 类 cursor 归一到四种朝向 */
+const RESIZE_CURSORS: Record<string, ResizeType> = {
+  'ew-resize': 'ew-resize', 'col-resize': 'ew-resize', 'e-resize': 'ew-resize', 'w-resize': 'ew-resize',
+  'ns-resize': 'ns-resize', 'row-resize': 'ns-resize', 'n-resize': 'ns-resize', 's-resize': 'ns-resize',
+  'nwse-resize': 'nwse-resize', 'nw-resize': 'nwse-resize', 'se-resize': 'nwse-resize',
+  'nesw-resize': 'nesw-resize', 'ne-resize': 'nesw-resize', 'sw-resize': 'nesw-resize'
+}
+
 /* ==========================================================
    状态
    ========================================================== */
@@ -163,6 +178,12 @@ let stretch = 0
 let displayAngle = 0
 let wasStretching = false
 let crossOpacity = 0
+/* 准星从中心展开/收回的进度，避免只靠淡入显得突兀 */
+let crossGrow = 0
+
+/* 斜向尺寸调整的整体旋转角，与拉伸旋转互斥 */
+let orientAngle = 0
+let orientTarget = 0
 
 let prevAbsorbing = false
 let prevHoverEl: Element | null = null
@@ -179,6 +200,7 @@ const crossCache = { h: '', v: '', d: '', o: -1 }
 
 /* 识别规则（selector 变化时重建） */
 let rules: Array<{ selector: string; type: CursorType }> = []
+let cursorCache = new WeakMap<Element, { value: string; at: number }>()
 
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t
 
@@ -186,6 +208,36 @@ function timeLerp(current: number, target: number, base: number, dt: number) {
   if (base >= 1) return target
   const factor = 1 - Math.pow(1 - base, dt / 16.67)
   return current + (target - current) * factor
+}
+
+function isResizeType(type: CursorType) {
+  return RESIZE_CURSORS[type] !== undefined
+}
+
+function readCursorValue(el: Element): string {
+  const now = performance.now()
+  const cached = cursorCache.get(el)
+  if (cached && now - cached.at < CURSOR_CACHE_TTL) return cached.value
+
+  let value = ''
+  if (props.hideNativeCursor) {
+    // 光标覆盖类会把所有元素的 cursor 强制为 none，摘掉后才能读到真实声明
+    const root = document.documentElement
+    root.classList.remove('ac-cursor-none')
+    try {
+      value = getComputedStyle(el).cursor
+    } finally {
+      root.classList.add('ac-cursor-none')
+    }
+  } else {
+    value = getComputedStyle(el).cursor
+  }
+  cursorCache.set(el, { value, at: now })
+  return value
+}
+
+function resolveResizeType(el: Element): ResizeType | '' {
+  return RESIZE_CURSORS[readCursorValue(el)] || ''
 }
 
 /* ==========================================================
@@ -216,10 +268,18 @@ function buildRules() {
   ]
 }
 
+function normalizeCursorType(raw: string): CursorType {
+  return (RESIZE_CURSORS[raw] || raw) as CursorType
+}
+
 function detect(el: Element | null): { el: Element; type: CursorType } | null {
   if (!el || !el.closest) return null
   const explicit = el.closest('[data-cursor]') as HTMLElement | null
-  if (explicit) return { el: explicit, type: (explicit.dataset.cursor || '') as CursorType }
+  if (explicit) return { el: explicit, type: normalizeCursorType(explicit.dataset.cursor || '') }
+
+  const resizeType = resolveResizeType(el)
+  if (resizeType) return { el, type: resizeType }
+
   for (let i = 0; i < rules.length; i++) {
     const found = el.closest(rules[i].selector)
     if (found) return { el: found, type: rules[i].type }
@@ -387,6 +447,7 @@ function hideRing() {
   const r = ringEl.value
   if (r && cache.op !== '0') { r.style.opacity = '0'; cache.op = '0' }
   crossOpacity = 0
+  crossGrow = 0
   if (crossCache.o !== 0) {
     if (crossHEl.value) crossHEl.value.style.opacity = '0'
     if (crossVEl.value) crossVEl.value.style.opacity = '0'
@@ -439,7 +500,7 @@ function frame() {
 
   /* 拉伸：只在接近方形的自由态 */
   const stretchAllowed = props.stretch && !reduceMotion && !crossMode && !isAbsorbed &&
-    hoverType !== 'text' && Math.abs(rw - rh) < 10
+    hoverType !== 'text' && !isResizeType(hoverType) && Math.abs(rw - rh) < 10
 
   let targetStretch = 0
   if (stretchAllowed && speed > SPEED_DEADZONE) {
@@ -541,6 +602,12 @@ function frame() {
   } else if (hoverType === 'drag') {
     tw = DRAG_SIZE; th = DRAG_SIZE
     for (let i = 0; i < 8; i++) tRadii[i] = DRAG_SIZE / 2
+  } else if (isResizeType(hoverType)) {
+    const isVertical = hoverType === 'ns-resize'
+    tw = isVertical ? RESIZE_THICK : RESIZE_LEN
+    th = isVertical ? RESIZE_LEN : RESIZE_THICK
+    for (let i = 0; i < 8; i++) tRadii[i] = RESIZE_THICK / 2
+    tBorder = 1
   } else if (hoverType === 'text') {
     tw = IBEAM_W; th = IBEAM_H
     for (let i = 0; i < 8; i++) tRadii[i] = 1
@@ -549,6 +616,12 @@ function frame() {
     tw = DEFAULT_SIZE; th = DEFAULT_SIZE
     for (let i = 0; i < 8; i++) tRadii[i] = DEFAULT_SIZE / 2
   }
+
+  /* 斜向调整时整体旋转，圆环阶段旋转不可见，收拢成线后才显出角度 */
+  orientTarget = hoverType === 'nwse-resize' ? Math.PI / 4
+    : hoverType === 'nesw-resize' ? -Math.PI / 4 : 0
+  orientAngle = timeLerp(orientAngle, orientTarget, reduceMotion ? 1 : RESIZE_EASE, dt)
+  if (Math.abs(orientAngle - orientTarget) < 0.001) orientAngle = orientTarget
 
   /* 尺寸插值；位置由锚点直接推出，不再二次缓动 */
   let rectEase = reduceMotion ? 1 : RECT_EASE_IDLE
@@ -595,6 +668,7 @@ function frame() {
   }
 
   let transform = 'translate3d(' + rx.toFixed(2) + 'px, ' + ry.toFixed(2) + 'px, 0)'
+  if (orientAngle !== 0) transform += ' rotate(' + orientAngle.toFixed(4) + 'rad)'
   if (stretch > STRETCH_MIN && stretchAllowed) {
     transform += ' rotate(' + displayAngle.toFixed(4) + 'rad) scale(' +
       (1 + stretch).toFixed(4) + ', ' + (1 - stretch * 0.45).toFixed(4) + ')'
@@ -612,15 +686,18 @@ function frame() {
     cache.cls = pressedCls
   }
 
-  /* 十字 */
+  /* 十字：圆环收拢的同时从中心展开，退出时按原路收回 */
   const targetCross = (crossMode && visible) ? 1 : 0
   crossOpacity = timeLerp(crossOpacity, targetCross, 0.32, dt)
   if (Math.abs(crossOpacity - targetCross) < 0.01) crossOpacity = targetCross
+  crossGrow = timeLerp(crossGrow, targetCross, 0.36, dt)
+  if (Math.abs(crossGrow - targetCross) < 0.01) crossGrow = targetCross
 
   if (crossOpacity > 0) {
-    const th = 'translate3d(' + (mouseX - CROSS_LEN / 2) + 'px, ' + (mouseY - CROSS_THICK / 2) + 'px, 0)'
-    const tv = 'translate3d(' + (mouseX - CROSS_THICK / 2) + 'px, ' + (mouseY - CROSS_LEN / 2) + 'px, 0)'
-    const td = 'translate3d(' + (mouseX - CROSS_DOT / 2) + 'px, ' + (mouseY - CROSS_DOT / 2) + 'px, 0)'
+    const grow = (0.15 + 0.85 * crossGrow).toFixed(3)
+    const th = 'translate3d(' + (mouseX - CROSS_LEN / 2) + 'px, ' + (mouseY - CROSS_THICK / 2) + 'px, 0) scale(' + grow + ', 1)'
+    const tv = 'translate3d(' + (mouseX - CROSS_THICK / 2) + 'px, ' + (mouseY - CROSS_LEN / 2) + 'px, 0) scale(1, ' + grow + ')'
+    const td = 'translate3d(' + (mouseX - CROSS_DOT / 2) + 'px, ' + (mouseY - CROSS_DOT / 2) + 'px, 0) scale(' + grow + ')'
     if (crossHEl.value && th !== crossCache.h) { crossHEl.value.style.transform = th; crossCache.h = th }
     if (crossVEl.value && tv !== crossCache.v) { crossVEl.value.style.transform = tv; crossCache.v = tv }
     if (crossDotEl.value && td !== crossCache.d) { crossDotEl.value.style.transform = td; crossCache.d = td }
@@ -654,12 +731,14 @@ function frame() {
 
   settled = !dirty && !hitDirty && !pendingAbsorb &&
     stretch === 0 &&
+    orientAngle === orientTarget &&
     absorbProgress === targetProgress &&
     follow === targetFollow &&
     goalX === idealX && goalY === idealY &&
     rw === tw && rh === th &&
     radiiSettled && borderW === tBorder && press === targetPress &&
-    crossOpacity === targetCross
+    crossOpacity === targetCross &&
+    crossGrow === targetCross
 
   dirty = false
   hitDirty = false
@@ -794,6 +873,7 @@ function stop() {
 
 /** 手动触发一次刷新（例如列表渲染完、布局变化后） */
 function refresh() {
+  cursorCache = new WeakMap()
   hitDirty = true
   dirty = true
   wake()
@@ -879,6 +959,68 @@ html.ac-cursor-none * {
 
 .ac-ring[data-type='text'] {
   border-color: var(--ac-color, currentColor);
+}
+
+.ac-ring[data-type='ew-resize'],
+.ac-ring[data-type='ns-resize'],
+.ac-ring[data-type='nwse-resize'],
+.ac-ring[data-type='nesw-resize'] {
+  border-color: var(--ac-color, currentColor);
+}
+
+/* 双向箭头由伪元素绘制，透明度随 data-type 淡入淡出 */
+.ac-ring::before,
+.ac-ring::after {
+  content: '';
+  position: absolute;
+  width: 0;
+  height: 0;
+  opacity: 0;
+  transition: opacity 0.18s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.ac-ring[data-type='ew-resize']::before,
+.ac-ring[data-type='nwse-resize']::before,
+.ac-ring[data-type='nesw-resize']::before {
+  left: -6px;
+  top: 50%;
+  transform: translateY(-50%);
+  border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent;
+  border-right: 5px solid var(--ac-color, currentColor);
+  opacity: 1;
+}
+
+.ac-ring[data-type='ew-resize']::after,
+.ac-ring[data-type='nwse-resize']::after,
+.ac-ring[data-type='nesw-resize']::after {
+  right: -6px;
+  top: 50%;
+  transform: translateY(-50%);
+  border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent;
+  border-left: 5px solid var(--ac-color, currentColor);
+  opacity: 1;
+}
+
+.ac-ring[data-type='ns-resize']::before {
+  top: -6px;
+  left: 50%;
+  transform: translateX(-50%);
+  border-left: 3.5px solid transparent;
+  border-right: 3.5px solid transparent;
+  border-bottom: 5px solid var(--ac-color, currentColor);
+  opacity: 1;
+}
+
+.ac-ring[data-type='ns-resize']::after {
+  bottom: -6px;
+  left: 50%;
+  transform: translateX(-50%);
+  border-left: 3.5px solid transparent;
+  border-right: 3.5px solid transparent;
+  border-top: 5px solid var(--ac-color, currentColor);
+  opacity: 1;
 }
 
 .ac-cross-h,
